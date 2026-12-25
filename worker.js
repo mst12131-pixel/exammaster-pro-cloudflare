@@ -671,6 +671,172 @@ async function deleteByFilters(env, table, url) {
   return count;
 }
 
+
+/* =========================================================
+   STUDENT FEEDBACK — isolated additive REST handler
+   Requires D1 migration: student_feedback.sql
+   Student writes require a valid ExamMaster session.
+   Admin mutations require ADMIN_API_KEY.
+   ========================================================= */
+
+function feedbackAdminAllowed(request, env) {
+  // Do not inherit adminAllowed()'s development fallback for this feature.
+  // Feedback moderation must have an explicitly configured admin key.
+  if (!env.ADMIN_API_KEY) return false;
+  return adminAllowed(request, env);
+}
+
+
+async function ensureStudentFeedbackTable(env) {
+  await env.DB.prepare(`
+    CREATE TABLE IF NOT EXISTS student_feedback (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_id TEXT NOT NULL,
+      author_name TEXT NOT NULL,
+      comment TEXT NOT NULL,
+      rating INTEGER NOT NULL CHECK (rating BETWEEN 1 AND 5),
+      photo_data TEXT,
+      published INTEGER NOT NULL DEFAULT 1 CHECK (published IN (0, 1)),
+      muted INTEGER NOT NULL DEFAULT 0 CHECK (muted IN (0, 1)),
+      created_at TEXT NOT NULL
+    )
+  `).run();
+
+  await env.DB.prepare(`
+    CREATE INDEX IF NOT EXISTS idx_student_feedback_public
+    ON student_feedback (published, muted, created_at DESC)
+  `).run();
+
+  await env.DB.prepare(`
+    CREATE INDEX IF NOT EXISTS idx_student_feedback_user
+    ON student_feedback (user_id, created_at DESC)
+  `).run();
+}
+
+async function handleStudentFeedback(request, env, url) {
+  await ensureStudentFeedbackTable(env);
+  const method = request.method;
+
+  if (method === 'GET') {
+    if (feedbackAdminAllowed(request, env)) {
+      const limit = Math.min(200, Math.max(1, Number(url.searchParams.get('limit') || 200)));
+      const rows = await env.DB.prepare(
+        `SELECT id,user_id,author_name,comment,rating,photo_data,published,muted,created_at
+         FROM student_feedback ORDER BY created_at DESC LIMIT ?`
+      ).bind(limit).all();
+      return json(rows.results || []);
+    }
+
+    // Public visitors can only ever receive published, unmuted entries.
+    const rows = await env.DB.prepare(
+      `SELECT id,author_name,comment,rating,photo_data,published,muted,created_at
+       FROM student_feedback
+       WHERE published=1 AND muted=0
+       ORDER BY created_at DESC LIMIT 20`
+    ).all();
+    return json(rows.results || []);
+  }
+
+  if (method === 'POST') {
+    const session = await authSession(request, env);
+    if (!session) return bad('Please sign in to submit feedback.', 401);
+
+    let body = {};
+    try {
+      body = await request.json();
+    } catch (_) {
+      return bad('Invalid JSON body');
+    }
+
+    const comment = String(body.comment || '').trim();
+    const authorName = String(body.author_name || session.display_name || session.email || 'Student').trim();
+    const rating = Number(body.rating);
+    const photoData = body.photo_data == null ? null : String(body.photo_data);
+
+    if (comment.length < 3 || comment.length > 600) {
+      return bad('Feedback comment must be between 3 and 600 characters.');
+    }
+    if (!Number.isInteger(rating) || rating < 1 || rating > 5) {
+      return bad('Rating must be between 1 and 5.');
+    }
+    if (!authorName || authorName.length > 60) {
+      return bad('Name must be between 1 and 60 characters.');
+    }
+    if (photoData && (
+      photoData.length > 500000 ||
+      !/^data:image\/(?:jpeg|jpg|png|webp);base64,[A-Za-z0-9+/=]+$/i.test(photoData)
+    )) {
+      return bad('Photo is invalid or too large. Please choose a smaller image.', 413);
+    }
+
+    const createdAt = nowIso();
+    const result = await env.DB.prepare(
+      `INSERT INTO student_feedback
+       (user_id,author_name,comment,rating,photo_data,published,muted,created_at)
+       VALUES (?,?,?,?,?,1,0,?)`
+    ).bind(
+      String(session.user_id),
+      authorName.slice(0, 60),
+      comment,
+      rating,
+      photoData,
+      createdAt
+    ).run();
+
+    return json({
+      success: true,
+      id: Number(result.meta?.last_row_id || 0),
+      message: 'Thank you! Your feedback has been published.'
+    }, 201);
+  }
+
+  if (method === 'PATCH') {
+    if (!feedbackAdminAllowed(request, env)) return bad('Admin authorization required.', 401);
+
+    let body = {};
+    try {
+      body = await request.json();
+    } catch (_) {
+      return bad('Invalid JSON body');
+    }
+
+    const id = Number(url.searchParams.get('id') || body.id);
+    if (!Number.isSafeInteger(id) || id <= 0) return bad('A valid feedback id is required.');
+
+    const updates = [];
+    const values = [];
+    for (const field of ['published', 'muted']) {
+      if (Object.prototype.hasOwnProperty.call(body, field)) {
+        const value = body[field] === true || body[field] === 1 || body[field] === '1' ? 1 : 0;
+        updates.push(`"${field}"=?`);
+        values.push(value);
+      }
+    }
+    if (!updates.length) return bad('No supported feedback state was supplied.');
+
+    const result = await env.DB.prepare(
+      `UPDATE student_feedback SET ${updates.join(',')} WHERE id=?`
+    ).bind(...values, id).run();
+
+    return json({ success: true, updated: Number(result.meta?.changes || 0) });
+  }
+
+  if (method === 'DELETE') {
+    if (!feedbackAdminAllowed(request, env)) return bad('Admin authorization required.', 401);
+    const id = Number(url.searchParams.get('id'));
+    if (!Number.isSafeInteger(id) || id <= 0) return bad('A valid feedback id is required.');
+
+    const result = await env.DB.prepare(
+      `DELETE FROM student_feedback WHERE id=?`
+    ).bind(id).run();
+
+    return json({ success: true, deleted: Number(result.meta?.changes || 0) });
+  }
+
+  return bad('Method not allowed', 405);
+}
+
+
 async function handleRest(request, env, table, url) {
   if (!TABLES.has(table)) return bad('Table not found: ' + table, 404);
 
@@ -1639,6 +1805,10 @@ export default {
 
       if (path === '/api/import/json') {
         return handleJsonImport(request, env);
+      }
+
+      if (path === '/rest/v1/student_feedback') {
+        return handleStudentFeedback(request, env, url);
       }
 
       if (path.startsWith('/rest/v1/')) {
